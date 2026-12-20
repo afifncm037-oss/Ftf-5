@@ -1,0 +1,1685 @@
+-- Nova FTF Hub (Loader + UI Sounds + All Up Info + Auto Farm + FTF ESP)
+-- Gate: Strictly Flee the Facility ("ONLY FTF IS SUPPORTED" otherwise)
+-- Smart Player ESP removed (FTF Highlight ESP kept).
+
+local genv = (getgenv and getgenv()) or _G
+if genv.NOVA_FTF_UNLOAD then pcall(genv.NOVA_FTF_UNLOAD) end
+if genv.FTF_UNLOAD then pcall(genv.FTF_UNLOAD) end
+
+-- Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = (gethui and gethui()) or game:GetService("CoreGui")
+local SoundService = game:GetService("SoundService")
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local GuiService = game:GetService("GuiService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterPlayer = game:GetService("StarterPlayer")
+local Lighting = game:GetService("Lighting")
+local VirtualUser = game:GetService("VirtualUser")
+local CollectionService = game:GetService("CollectionService")
+local PathfindingService = game:GetService("PathfindingService")
+local TeleportService = game:GetService("TeleportService")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local OWNER_ID = 3865313123
+local IS_OWNER = (LocalPlayer.UserId == OWNER_ID)
+local ALL_UP_INFO_FILE = "NOVA_FTF_ALL_UP_INFO_v1.json"
+local CONFIG_FILE = "Nova_FTF_Config.json"
+local SLOW_LOAD_DURATION = 0
+local AURA_REACH = 12
+
+local ScriptUnloaded = false
+local BypassFailedTriggered = false
+local LoaderAnalysisComplete = false
+local ActiveFeatureHooks = false
+local HooksInstalled = false
+local LoopsStarted = false
+local HubBuilt = false
+local Unloaded = false
+
+local Connections = {}
+local Lifespan = {}
+local FullScriptUnload = function() end
+local TriggerBypassFailed = function() end
+local ForceHubHiddenDuringLoad = nil
+
+-- ==========================================
+-- 1. DETECT REAL EXECUTOR NAME
+-- ==========================================
+local function getRealExecutor()
+	local env = (getgenv and getgenv()) or _G
+	local globalEnv = (getfenv and getfenv(0)) or _G
+	local candidates = {
+		env.identifyexecutor, env.getexecutorname, env.get_executor_name, env.GetExecutorName, env.whatexecutor,
+		globalEnv.identifyexecutor, globalEnv.getexecutorname, _G.identifyexecutor, _G.getexecutorname,
+	}
+	for _, fn in ipairs(candidates) do
+		if type(fn) == "function" then
+			local ok, name, version = pcall(fn)
+			if ok and type(name) == "string" and name ~= "" then
+				if type(version) == "string" and version ~= "" then
+					return name .. " (" .. version .. ")"
+				end
+				return name
+			end
+		end
+	end
+	return "Unknown Executor"
+end
+
+local DETECTED_EXECUTOR = "Detecting..."
+
+-- ==========================================
+-- LOADER UI & GATEKEEPER (FTF ONLY)
+-- ==========================================
+local function GetGuiParent()
+	local parentTarget = CoreGui
+	pcall(function()
+		if typeof(gethui) == "function" then
+			local hui = gethui()
+			if hui then parentTarget = hui end
+		end
+	end)
+	return parentTarget
+end
+
+local ScanReport = { Found = false, DetectedCount = 0, FixedCount = 0, Signals = {} }
+
+local LoaderUI = {
+	Gui = nil, Card = nil, GameInfoLabel = nil, StageListLabel = nil, StatusLabel = nil, BarFill = nil, Stroke = nil,
+	Lines = {
+		executor = "Executor: Detecting...",
+		game = "Identifying game: IDENTIFYING GAME...",
+		gate = "Game check: waiting",
+		ac = "Checking anti cheat: waiting",
+		bugs = "Bug found: no | Detected: 0 | Fixed: 0",
+		features = "Building features: waiting",
+		hub = "Building hub: waiting",
+		coloring = "Applying coloring: waiting",
+		loops = "Live loops: waiting",
+	},
+}
+
+local function RenderLoaderLines()
+	if not LoaderUI.StageListLabel then return end
+	local ordered = {
+		LoaderUI.Lines.executor, LoaderUI.Lines.game, LoaderUI.Lines.gate, LoaderUI.Lines.ac,
+		LoaderUI.Lines.bugs, LoaderUI.Lines.features, LoaderUI.Lines.hub, LoaderUI.Lines.coloring, LoaderUI.Lines.loops,
+	}
+	pcall(function() LoaderUI.StageListLabel.Text = table.concat(ordered, "\n") end)
+end
+
+local function SetLoaderLine(key, text)
+	if LoaderUI.Lines[key] ~= nil then LoaderUI.Lines[key] = text end
+	RenderLoaderLines()
+end
+
+local function SyncBugReportLine()
+	local foundWord = (ScanReport.DetectedCount > 0 or ScanReport.Found) and "yes" or "no"
+	ScanReport.Found = (foundWord == "yes")
+	SetLoaderLine("bugs", string.format("Bug found: %s | Detected: %d | Fixed: %d", foundWord, math.max(0, ScanReport.DetectedCount), math.max(0, ScanReport.FixedCount)))
+end
+
+local function RecordRealIssueFound(reason)
+	ScanReport.DetectedCount += 1
+	ScanReport.Found = true
+	if reason then table.insert(ScanReport.Signals, tostring(reason)) end
+	SyncBugReportLine()
+end
+
+local function CreateLoaderCard()
+	if LoaderUI.Gui and LoaderUI.Gui.Parent then return LoaderUI end
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "NovaFTFLoaderGui"
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	sg.DisplayOrder = 999999
+	sg.Parent = GetGuiParent()
+
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(0, 440, 0, 316)
+	card.Position = UDim2.new(0.5, -220, 0.5, -158)
+	card.BackgroundColor3 = Color3.fromRGB(12, 13, 18)
+	card.BorderSizePixel = 0
+	card.Parent = sg
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(240, 68, 68)
+	stroke.Thickness = 1.5
+	stroke.Transparency = 0.2
+	stroke.Parent = card
+
+	local topBar = Instance.new("Frame")
+	topBar.Size = UDim2.new(1, 0, 0, 34)
+	topBar.BackgroundColor3 = Color3.fromRGB(19, 21, 29)
+	topBar.BorderSizePixel = 0
+	topBar.Parent = card
+	Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 10)
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -24, 1, 0)
+	title.Position = UDim2.new(0, 12, 0, 0)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.Code
+	title.TextSize = 13
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextColor3 = Color3.fromRGB(245, 247, 252)
+	title.Text = "NOVA//LOADER — FLEE THE FACILITY ONLY"
+	title.Parent = topBar
+
+	local gameInfo = Instance.new("TextLabel")
+	gameInfo.Size = UDim2.new(1, -24, 0, 18)
+	gameInfo.Position = UDim2.new(0, 12, 0, 40)
+	gameInfo.BackgroundTransparency = 1
+	gameInfo.Font = Enum.Font.GothamBold
+	gameInfo.TextSize = 12
+	gameInfo.TextXAlignment = Enum.TextXAlignment.Left
+	gameInfo.TextTruncate = Enum.TextTruncate.AtEnd
+	gameInfo.TextColor3 = Color3.fromRGB(175, 184, 206)
+	gameInfo.Text = "Identifying game: IDENTIFYING GAME..."
+	gameInfo.Parent = card
+
+	local stageList = Instance.new("TextLabel")
+	stageList.Size = UDim2.new(1, -24, 0, 176)
+	stageList.Position = UDim2.new(0, 12, 0, 62)
+	stageList.BackgroundColor3 = Color3.fromRGB(16, 18, 25)
+	stageList.BorderSizePixel = 0
+	stageList.Font = Enum.Font.Code
+	stageList.TextSize = 11
+	stageList.TextXAlignment = Enum.TextXAlignment.Left
+	stageList.TextYAlignment = Enum.TextYAlignment.Top
+	stageList.TextColor3 = Color3.fromRGB(205, 212, 228)
+	stageList.Parent = card
+	Instance.new("UICorner", stageList).CornerRadius = UDim.new(0, 7)
+
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -24, 0, 28)
+	statusLabel.Position = UDim2.new(0, 12, 0, 244)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Font = Enum.Font.GothamBold
+	statusLabel.TextSize = 12
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.TextWrapped = true
+	statusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	statusLabel.Text = "Identifying game: IDENTIFYING GAME..."
+	statusLabel.Parent = card
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, -24, 0, 6)
+	track.Position = UDim2.new(0, 12, 1, -16)
+	track.BackgroundColor3 = Color3.fromRGB(28, 31, 42)
+	track.BorderSizePixel = 0
+	track.Parent = card
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0.05, 0, 1, 0)
+	fill.BackgroundColor3 = Color3.fromRGB(240, 68, 68)
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+	LoaderUI.Gui, LoaderUI.Card, LoaderUI.GameInfoLabel = sg, card, gameInfo
+	LoaderUI.StageListLabel, LoaderUI.StatusLabel, LoaderUI.BarFill, LoaderUI.Stroke = stageList, statusLabel, fill, stroke
+	RenderLoaderLines()
+	return LoaderUI
+end
+
+local function SetLoaderProgress(progress, text, isError)
+	CreateLoaderCard()
+	local pct = math.clamp(tonumber(progress) or 0, 0, 1)
+	pcall(function()
+		LoaderUI.BarFill.Size = UDim2.new(pct, 0, 1, 0)
+		if text then LoaderUI.StatusLabel.Text = text end
+		local col = isError and Color3.fromRGB(255, 82, 82) or Color3.fromRGB(240, 68, 68)
+		LoaderUI.StatusLabel.TextColor3 = isError and Color3.fromRGB(255, 82, 82) or Color3.fromRGB(255, 255, 255)
+		LoaderUI.BarFill.BackgroundColor3 = col
+		LoaderUI.Stroke.Color = col
+	end)
+	if SLOW_LOAD_DURATION > 0 then task.wait(SLOW_LOAD_DURATION / 10) else RunService.Heartbeat:Wait() end
+end
+
+local function DestroyLoaderCard()
+	pcall(function()
+		if LoaderUI.Gui then LoaderUI.Gui:Destroy(); LoaderUI.Gui = nil end
+	end)
+end
+
+local DetectedGame = { Name = tostring(game.Name or "Unknown Game"), Description = "", Genre = "", PlaceId = game.PlaceId }
+
+local function IdentifyCurrentGame()
+	local nameVal, descVal, genreVal = tostring(game.Name or "Unknown Game"), "", ""
+	local ok, info = pcall(function() return MarketplaceService:GetProductInfoAsync(game.PlaceId) end)
+	if ok and type(info) == "table" then
+		if type(info.Name) == "string" and #info.Name > 0 then nameVal = info.Name end
+		if type(info.Description) == "string" then descVal = info.Description end
+		if type(info.Genre) == "string" then genreVal = info.Genre end
+	end
+	DetectedGame = { Name = nameVal, Description = descVal, Genre = genreVal, PlaceId = game.PlaceId }
+	pcall(function() LoaderUI.GameInfoLabel.Text = "Identifying game: " .. DetectedGame.Name end)
+	SetLoaderLine("game", "Identifying game: " .. DetectedGame.Name)
+	return DetectedGame
+end
+
+local function IsFleeTheFacility(gameData)
+	if ReplicatedStorage:FindFirstChild("RemoteEvent") and (ReplicatedStorage:FindFirstChild("CurrentMap") or Workspace:FindFirstChild("ComputerTable", true)) then
+		return true
+	end
+	if not gameData then return false end
+	local text = string.lower(tostring(gameData.Name or "") .. " " .. tostring(gameData.Genre or ""))
+	if text:find("flee the facility") or text:find("%f[%a]ftf%f[%A]") then
+		return true
+	end
+	return false
+end
+
+local AntiCheatNamePatterns = { "anticheat", "anti%-cheat", "ac_client", "acmain", "byfron", "hyperion", "adonis", "banremote", "kickremote", "flagremote" }
+
+local function AnalyzeGameAntiCheat()
+	ScanReport.Found, ScanReport.DetectedCount, ScanReport.FixedCount = false, 0, 0
+	table.clear(ScanReport.Signals)
+	SyncBugReportLine()
+	local visited = 0
+	for _, root in ipairs({ ReplicatedStorage, StarterPlayer }) do
+		for _, desc in ipairs(root:GetDescendants()) do
+			visited += 1
+			if visited > 1500 then break end
+			if desc:IsA("BaseScript") or desc:IsA("ModuleScript") or desc:IsA("RemoteEvent") then
+				local n = string.lower(desc.Name)
+				for _, pat in ipairs(AntiCheatNamePatterns) do
+					if n:find(pat) then
+						RecordRealIssueFound(desc.Name .. " [" .. pat .. "]")
+						break
+					end
+				end
+			end
+		end
+		if visited > 1500 then break end
+	end
+	return ScanReport
+end
+
+local function AbortWithMessage(lineKey, bannerText, isError)
+	if ScriptUnloaded then return end
+	ScriptUnloaded = true
+	Unloaded = true
+	if lineKey then SetLoaderLine(lineKey, bannerText) end
+	SetLoaderProgress(1, bannerText, isError == true)
+	pcall(FullScriptUnload)
+	task.delay(2.5, DestroyLoaderCard)
+end
+
+TriggerBypassFailed = function(reason)
+	if BypassFailedTriggered then return end
+	BypassFailedTriggered = true
+	AbortWithMessage("ac", reason or "BYPASS FAILED", true)
+end
+
+-- ==========================================
+-- AUDIO & ALL UP INFO STATE
+-- ==========================================
+local SWORD_UNSHEATH_ID = "rbxassetid://12222225"
+local SWORD_SLASH_ID = "rbxassetid://12222216"
+local SWORD_LUNGE_ID = "rbxassetid://12222208"
+
+local UISoundPresets = {
+	Sword = { OpenId = SWORD_UNSHEATH_ID, CloseId = SWORD_SLASH_ID, ClickId = SWORD_LUNGE_ID, OpenPitch = 1.0, ClosePitch = 1.0, ClickPitch = 1.0 },
+	Pop = { Id = "rbxassetid://6895079853", OpenPitch = 1.05, ClosePitch = 0.85, ClickPitch = 1.25 },
+	Snap = { Id = "rbxassetid://9119707425", OpenPitch = 1.0, ClosePitch = 0.8, ClickPitch = 1.15 },
+	Tick = { Id = "rbxassetid://6895079853", OpenPitch = 1.2, ClosePitch = 0.9, ClickPitch = 1.4 },
+	Soft = { Id = "rbxassetid://9119707425", OpenPitch = 0.88, ClosePitch = 0.72, ClickPitch = 0.95 },
+	Retro = { Id = "rbxassetid://12221967", OpenPitch = 1.1, ClosePitch = 0.85, ClickPitch = 1.25 },
+}
+local UISoundChoices = { "Sword", "Pop", "Snap", "Tick", "Soft", "Retro", "Custom" }
+
+local PaletteColors = {
+	Red = Color3.fromRGB(255, 80, 80), Green = Color3.fromRGB(80, 255, 120), Blue = Color3.fromRGB(80, 150, 255),
+	Yellow = Color3.fromRGB(255, 220, 80), Cyan = Color3.fromRGB(80, 235, 255), Purple = Color3.fromRGB(175, 95, 255),
+	Pink = Color3.fromRGB(255, 110, 195), White = Color3.fromRGB(255, 255, 255),
+}
+
+local Options = {
+	AntiFail = true, FailMethod = "Default", AntiRagdoll = false, FastCrawl = false, CrawlSpeed = 26,
+	AutoInteract = false, HitAura = false, TieAura = false, BeastCam = false, PlayerESP = false,
+	NoFog = false, ThirdPerson = false, AntiAFK = true, AutoFarm = false, FarmMode = "Pathfind (Undetected)",
+	InfJump = false, AutoFlop = false, TimingHack = false,
+	UISoundsEnabled = true, UISoundStyle = "Sword", UICustomSoundId = "", UISoundVolume = 0.45,
+	BoomboxId = "", BoomboxLoop = true, BoomboxVolume = 0.7,
+	ESP = { Computer = false, FreezePod = false, ExitDoor = false, Closet = false, Vent = false, Door = false },
+}
+
+local InfoMemoryFallback = { Locked = false, UniqueUsers = {}, ExecutorProfiles = {}, BlacklistedUsers = {}, UserVotes = {}, UserExecutions = {}, Comments = {} }
+local LiveCurrentExecutors = {}
+local AllUpInfoData = nil
+local MyUserKey = tostring(LocalPlayer.UserId)
+local ScriptFeaturesActive = false
+
+local function CreateDefaultInfoData()
+	return { Locked = false, UniqueUsers = {}, ExecutorProfiles = {}, BlacklistedUsers = {}, UserVotes = {}, UserExecutions = {}, Comments = {} }
+end
+
+local function LoadAllUpInfoData()
+	local data = CreateDefaultInfoData()
+	if typeof(isfile) == "function" and typeof(readfile) == "function" then
+		local ok, exists = pcall(isfile, ALL_UP_INFO_FILE)
+		if ok and exists then
+			local rOk, raw = pcall(readfile, ALL_UP_INFO_FILE)
+			if rOk and type(raw) == "string" and #raw > 0 then
+				local dOk, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
+				if dOk and type(decoded) == "table" then
+					data.Locked = (decoded.Locked == true)
+					if type(decoded.UniqueUsers) == "table" then for k, v in pairs(decoded.UniqueUsers) do if v == true then data.UniqueUsers[tostring(k)] = true end end end
+					if type(decoded.ExecutorProfiles) == "table" then
+						for k, prof in pairs(decoded.ExecutorProfiles) do
+							if type(prof) == "table" then
+								data.ExecutorProfiles[tostring(k)] = {
+									DisplayName = tostring(prof.DisplayName or "Player"), Username = tostring(prof.Username or "Unknown"),
+									UserId = tonumber(prof.UserId) or tonumber(k) or 0, Runs = tonumber(prof.Runs) or 1,
+								}
+							end
+						end
+					end
+					if type(decoded.BlacklistedUsers) == "table" then for k, v in pairs(decoded.BlacklistedUsers) do if v == true then data.BlacklistedUsers[tostring(k)] = true end end end
+					if type(decoded.UserVotes) == "table" then for k, v in pairs(decoded.UserVotes) do if v == "like" or v == "dislike" then data.UserVotes[tostring(k)] = v end end end
+					if type(decoded.UserExecutions) == "table" then for k, v in pairs(decoded.UserExecutions) do if type(v) == "number" then data.UserExecutions[tostring(k)] = v end end end
+					if type(decoded.Comments) == "table" then
+						for _, item in ipairs(decoded.Comments) do
+							if type(item) == "table" and type(item.Text) == "string" and #item.Text > 0 then
+								table.insert(data.Comments, { DisplayName = tostring(item.DisplayName or "Player"), Username = tostring(item.Username or "Unknown"), UserId = tonumber(item.UserId) or 0, Text = item.Text })
+							end
+						end
+					end
+					return data
+				end
+			end
+		end
+	end
+	data.Locked = InfoMemoryFallback.Locked
+	for k, v in pairs(InfoMemoryFallback.UniqueUsers) do data.UniqueUsers[k] = v end
+	for k, p in pairs(InfoMemoryFallback.ExecutorProfiles) do data.ExecutorProfiles[k] = table.clone(p) end
+	for k, v in pairs(InfoMemoryFallback.BlacklistedUsers) do data.BlacklistedUsers[k] = v end
+	for k, v in pairs(InfoMemoryFallback.UserVotes) do data.UserVotes[k] = v end
+	for k, v in pairs(InfoMemoryFallback.UserExecutions) do data.UserExecutions[k] = v end
+	for _, c in ipairs(InfoMemoryFallback.Comments) do table.insert(data.Comments, table.clone(c)) end
+	return data
+end
+
+local function SaveAllUpInfoData(data)
+	InfoMemoryFallback = {
+		Locked = data.Locked, UniqueUsers = table.clone(data.UniqueUsers), ExecutorProfiles = {},
+		BlacklistedUsers = table.clone(data.BlacklistedUsers), UserVotes = table.clone(data.UserVotes),
+		UserExecutions = table.clone(data.UserExecutions), Comments = {},
+	}
+	for k, p in pairs(data.ExecutorProfiles or {}) do InfoMemoryFallback.ExecutorProfiles[tostring(k)] = table.clone(p) end
+	for _, c in ipairs(data.Comments or {}) do table.insert(InfoMemoryFallback.Comments, table.clone(c)) end
+	if typeof(writefile) == "function" then
+		local ok, encoded = pcall(function() return HttpService:JSONEncode(InfoMemoryFallback) end)
+		if ok and type(encoded) == "string" then pcall(writefile, ALL_UP_INFO_FILE, encoded) end
+	end
+end
+
+local function IsUserBlacklisted(uid)
+	if tonumber(uid) == OWNER_ID then return false end
+	return AllUpInfoData and AllUpInfoData.BlacklistedUsers[tostring(uid)] == true
+end
+
+local function GetSavedExecutionCount()
+	local n = 0
+	for _, f in pairs(AllUpInfoData.UniqueUsers) do if f == true then n += 1 end end
+	return n
+end
+
+local function GetCurrentExecutorCount()
+	local n = 0
+	for _, a in pairs(LiveCurrentExecutors) do if a == true then n += 1 end end
+	return math.max(1, n)
+end
+
+local function GetVoteCounts()
+	local l, d = 0, 0
+	for _, v in pairs(AllUpInfoData.UserVotes) do
+		if v == "like" then l += 1 elseif v == "dislike" then d += 1 end
+	end
+	return l, d
+end
+
+local function CanUseScriptFeatures()
+	if not LoaderAnalysisComplete or ScriptUnloaded or BypassFailedTriggered then return false end
+	if IS_OWNER then return true end
+	if IsUserBlacklisted(LocalPlayer.UserId) then return false end
+	if AllUpInfoData and AllUpInfoData.Locked then return false end
+	return true
+end
+
+local function NormalizeSoundId(rawId)
+	local digits = tostring(rawId or ""):gsub("%s+", ""):match("%d+")
+	return digits and ("rbxassetid://" .. digits) or nil
+end
+
+local UISoundFolder, OpenHubSound, CloseHubSound, ClickButtonSound, BoomboxSound
+local function MakeUISound(name, soundId, vol, pitch)
+	local s = Instance.new("Sound")
+	s.Name, s.SoundId, s.Volume, s.PlaybackSpeed, s.Parent = name, soundId, vol or 0.45, pitch or 1, UISoundFolder
+	return s
+end
+
+local function ApplyUISoundStyle()
+	if not OpenHubSound or not CloseHubSound or not ClickButtonSound then return end
+	local preset = UISoundPresets[Options.UISoundStyle] or UISoundPresets.Sword
+	local oId, cId, kId = preset.OpenId or preset.Id, preset.CloseId or preset.Id, preset.ClickId or preset.Id
+	if Options.UISoundStyle == "Custom" then
+		local cid = NormalizeSoundId(Options.UICustomSoundId)
+		if cid then oId, cId, kId = cid, cid, cid end
+	end
+	local vol = math.clamp(tonumber(Options.UISoundVolume) or 0.45, 0, 2)
+	pcall(function()
+		OpenHubSound.SoundId, OpenHubSound.PlaybackSpeed, OpenHubSound.Volume = oId, preset.OpenPitch or 1, math.clamp(vol * 1.1, 0, 2)
+		CloseHubSound.SoundId, CloseHubSound.PlaybackSpeed, CloseHubSound.Volume = cId, preset.ClosePitch or 1, math.clamp(vol * 0.95, 0, 2)
+		ClickButtonSound.SoundId, ClickButtonSound.PlaybackSpeed, ClickButtonSound.Volume = kId, preset.ClickPitch or 1, math.clamp(vol * 0.8, 0, 2)
+	end)
+end
+
+local function PlayUISound(soundObj)
+	if not LoaderAnalysisComplete or ScriptUnloaded or not Options.UISoundsEnabled or not soundObj then return end
+	pcall(function() soundObj.TimePosition = 0; soundObj:Play() end)
+end
+
+-- ==========================================
+-- FTF SUBSYSTEMS (ESP, HOOK, AUTO FARM, RESCUE, AURA)
+-- ==========================================
+local RemoteEvent = ReplicatedStorage:WaitForChild("RemoteEvent", 15)
+local Shared = genv.FTF_SHARED or {}
+Shared.AntiFail = false
+Shared.Remote = RemoteEvent
+genv.FTF_SHARED = Shared
+
+local TempPlayerStatsModule
+pcall(function()
+	local m = LocalPlayer:WaitForChild("TempPlayerStatsModule", 15)
+	if m and m:IsA("ModuleScript") then TempPlayerStatsModule = require(m) end
+end)
+
+local Hook = { can = type(hookmetamethod) == "function" and type(getnamecallmethod) == "function", ok = genv.FTF_HOOKED == true, old = nil }
+local Legit = { busy = false, start = 0, last = 0, gen = 0, crawling = false }
+local Knock = { conns = {}, bound = {}, loop = nil, resets = 0, count = 0 }
+local Rescue = { busy = false, start = 0 }
+local Saved = { fog = nil, brightness = nil, clockTime = nil, cam = nil }
+local LastHit, TieState = {}, {}
+local ClosetList = {}
+local ActiveHighlights = { Computer = {}, FreezePod = {}, ExitDoor = {}, Closet = {}, Vent = {}, Door = {} }
+local PCBound = {}
+local PlayerRecords = {}
+local Metrics = { size = Vector3.new(2, 5, 2), rootHeight = 2.5, radius = 1 }
+local Cache = { Computers = {}, Doors = {}, FreezePods = {}, Lockers = {}, Exits = {}, Vents = {}, LastScan = -math.huge, LastMap = nil, LastMapAt = -math.huge }
+local ConfigData = {}
+local Controls = {}
+local SyncAntiFail = function() end
+local UpdateCam = function() end
+local RefreshAllUpInfoUI = function() end
+local SyncLockHubState = function() end
+
+local function Hold(c) if c then Lifespan[#Lifespan + 1] = c end; return c end
+local function AddConn(name, c)
+	if Connections[name] then pcall(function() Connections[name]:Disconnect() end) end
+	Connections[name] = c
+	return c
+end
+local function RemoveConn(name)
+	if Connections[name] then pcall(function() Connections[name]:Disconnect() end); Connections[name] = nil end
+end
+local function FireRemote(...) if RemoteEvent then pcall(function() RemoteEvent:FireServer(...) end) end end
+
+local function InstallHook()
+	if Hook.old then Hook.ok = true; return true end
+	if not Hook.can then return false end
+	local ok = pcall(function()
+		Hook.old = hookmetamethod(game, "__namecall", function(self, ...)
+			local args = { ... }
+			local s = genv.FTF_SHARED
+			if s and s.AntiFail and s.Remote and self == s.Remote and getnamecallmethod() == "FireServer" and args[1] == "SetPlayerMinigameResult" and args[2] ~= true then
+				args[2] = true
+				return self.FireServer(self, table.unpack(args))
+			end
+			return Hook.old(self, ...)
+		end)
+	end)
+	Hook.ok = ok and Hook.old ~= nil
+	genv.FTF_HOOKED = Hook.ok
+	return Hook.ok
+end
+
+local function EffectiveMethod()
+	if Options.FailMethod == "Legit" then return "Legit" end
+	return Hook.ok and "Hook" or "Pulse"
+end
+
+local function StatsOf(p) return (p and p:IsA("Player")) and p:FindFirstChild("TempPlayerStatsModule") or nil end
+local function IsBeast(p)
+	if not p or not p:IsA("Player") then return false end
+	local s = StatsOf(p)
+	local v = s and s:FindFirstChild("IsBeast")
+	if v and v:IsA("BoolValue") then return v.Value == true end
+	return p.Character ~= nil and p.Character:FindFirstChild("BeastPowers") ~= nil
+end
+local function CurrentBeast() for _, p in ipairs(Players:GetPlayers()) do if IsBeast(p) then return p end end; return nil end
+local function CapturedValue(p) local s = StatsOf(p); local v = s and s:FindFirstChild("Captured"); return (v and v:IsA("BoolValue")) and v or nil end
+local function GetHRP(p) local c = (p or LocalPlayer).Character; return c and c:FindFirstChild("HumanoidRootPart") end
+local function GetHum(p) local c = (p or LocalPlayer).Character; return c and c:FindFirstChildOfClass("Humanoid") end
+
+local function MeasureCharacter()
+	local c = LocalPlayer.Character
+	if not c then return end
+	local ok, cf, size = pcall(function() return c:GetBoundingBox() end)
+	local hrp = c:FindFirstChild("HumanoidRootPart")
+	if ok and cf and size and hrp then
+		Metrics.size = size
+		Metrics.rootHeight = math.max(hrp.Position.Y - (cf.Position.Y - size.Y * 0.5), size.Y * 0.4)
+		Metrics.radius = math.max(size.X, size.Z) * 0.5
+	end
+end
+
+local CurrentMapVal = ReplicatedStorage:FindFirstChild("CurrentMap")
+local CurrentPowerVal = ReplicatedStorage:FindFirstChild("CurrentPower")
+local AnimsFolder = ReplicatedStorage:FindFirstChild("Animations")
+local CrawlAnim = AnimsFolder and AnimsFolder:FindFirstChild("AnimCrawl")
+local CrawlTrack, ActionBox
+local PingItem
+pcall(function() PingItem = Stats.Network.ServerStatsItem["Data Ping"] end)
+
+local function MapHasObjects(m)
+	return m and m.Parent and (m:FindFirstChild("ComputerTable", true) ~= nil or m:FindFirstChild("FreezePod", true) ~= nil)
+end
+
+local function ActiveMap()
+	if CurrentMapVal then
+		local ok, v = pcall(function() return CurrentMapVal.Value end)
+		if ok and v ~= nil then
+			if typeof(v) == "Instance" and MapHasObjects(v) then return v end
+			local m = Workspace:FindFirstChild(tostring(v))
+			if MapHasObjects(m) then return m end
+		end
+	end
+	for _, inst in ipairs(Workspace:GetChildren()) do
+		if (inst:IsA("Model") or inst:IsA("Folder")) and MapHasObjects(inst) then return inst end
+	end
+	return nil
+end
+
+local function ActiveMapCached()
+	local now = os.clock()
+	if now - Cache.LastMapAt < 1 then return Cache.LastMap end
+	Cache.LastMapAt, Cache.LastMap = now, ActiveMap()
+	return Cache.LastMap
+end
+
+local Brick = { blue = BrickColor.new("Bright blue"), green = BrickColor.new("Dark green") }
+local Colors = {
+	ComputerOpen = Color3.fromRGB(0, 150, 255), ComputerDone = Color3.fromRGB(0, 255, 0),
+	FreezePod = Color3.fromRGB(0, 200, 255), ExitDoor = Color3.fromRGB(255, 255, 0),
+	Closet = Color3.fromRGB(139, 69, 19), Vent = Color3.fromRGB(128, 128, 128),
+	DoorOpen = Color3.fromRGB(0, 255, 0), DoorClosed = Color3.fromRGB(255, 0, 0),
+	Beast = Color3.fromRGB(255, 0, 0), Survivor = Color3.fromRGB(255, 255, 255),
+}
+
+local function ScreenOf(obj)
+	if not obj then return nil end
+	local s = obj:FindFirstChild("Screen") or obj:FindFirstChild("Screen", true)
+	return (s and s:IsA("BasePart")) and s or nil
+end
+local function IsComputerComplete(obj) local s = ScreenOf(obj); return s ~= nil and s.BrickColor == Brick.green end
+local function GetComputerColor(obj)
+	local s = ScreenOf(obj)
+	if not s then return Colors.ComputerOpen end
+	if s.BrickColor == Brick.blue then return Colors.ComputerOpen end
+	if s.BrickColor == Brick.green then return Colors.ComputerDone end
+	local c = s.Color
+	local mx = math.max(c.R, c.G, c.B)
+	return mx <= 0.001 and Colors.ComputerOpen or Color3.new(c.R / mx, c.G / mx, c.B / mx)
+end
+
+local function LockerModel(inst)
+	if inst:IsA("Model") then return inst end
+	local cur = inst.Parent
+	for _ = 1, 4 do
+		if not cur or cur == Workspace then break end
+		if cur:IsA("Model") then return cur end
+		cur = cur.Parent
+	end
+	return inst
+end
+
+local function LockerGeometry(inst)
+	local parts = {}
+	if inst:IsA("BasePart") then parts[1] = inst end
+	for _, d in ipairs(inst:GetDescendants()) do if d:IsA("BasePart") then parts[#parts + 1] = d end end
+	if #parts == 0 then return nil end
+	local anchor, bestVol
+	for _, p in ipairs(parts) do
+		local v = p.Size.X * p.Size.Y * p.Size.Z
+		if not bestVol or v > bestVol then anchor, bestVol = p, v end
+	end
+	if not anchor then return nil end
+	local pivot = anchor.CFrame
+	local minX, minY, minZ = math.huge, math.huge, math.huge
+	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+	local kept = 0
+	for _, p in ipairs(parts) do
+		if (p.Position - anchor.Position).Magnitude <= Metrics.size.Y * 4 then
+			kept += 1
+			local lp, hs = pivot:PointToObjectSpace(p.Position), p.Size * 0.5
+			minX, maxX = math.min(minX, lp.X - hs.X), math.max(maxX, lp.X + hs.X)
+			minY, maxY = math.min(minY, lp.Y - hs.Y), math.max(maxY, lp.Y + hs.Y)
+			minZ, maxZ = math.min(minZ, lp.Z - hs.Z), math.max(maxZ, lp.Z + hs.Z)
+		end
+	end
+	return kept > 0 and { pivot = pivot, low = Vector3.new(minX, minY, minZ), high = Vector3.new(maxX, maxY, maxZ) } or nil
+end
+
+local function RegisterLocker(inst)
+	if typeof(inst) ~= "Instance" or not inst.Parent then return false end
+	local map = ActiveMapCached()
+	if map and not inst:IsDescendantOf(map) then return false end
+	local targets = (inst:IsA("BasePart") or inst:IsA("Model")) and { inst } or {}
+	if #targets == 0 then
+		for _, ch in ipairs(inst:GetChildren()) do if ch:IsA("Model") or ch:IsA("BasePart") then targets[#targets + 1] = ch end end
+	end
+	local added = false
+	for _, t in ipairs(targets) do
+		local dupe = false
+		for _, e in ipairs(ClosetList) do if e.tagged == t then dupe = true; break end end
+		if not dupe then
+			local geo = LockerGeometry(t)
+			if geo then
+				local model = LockerModel(t)
+				ClosetList[#ClosetList + 1] = { tagged = t, model = model, geo = geo }
+				Cache.Lockers[#Cache.Lockers + 1] = model
+				added = true
+			end
+		end
+	end
+	return added
+end
+
+local function GetClosetCFrame(entry)
+	local geo = entry and entry.geo
+	if not entry.tagged or not entry.tagged.Parent or not geo then return nil end
+	local centerLocal = (geo.low + geo.high) * 0.5
+	local centerWorld = geo.pivot:PointToWorldSpace(centerLocal)
+	local floorY = geo.pivot:PointToWorldSpace(Vector3.new(centerLocal.X, geo.low.Y, centerLocal.Z)).Y
+	local frontDir = Vector3.new(geo.pivot.LookVector.X, 0, geo.pivot.LookVector.Z)
+	frontDir = frontDir.Magnitude > 0.01 and frontDir.Unit or Vector3.new(0, 0, 1)
+	local pos = Vector3.new(centerWorld.X, floorY + Metrics.rootHeight, centerWorld.Z)
+	return CFrame.lookAt(pos, pos + frontDir)
+end
+
+local function ScanMap(force)
+	if not force and os.clock() - Cache.LastScan < 3 then return end
+	Cache.LastScan = os.clock()
+	MeasureCharacter()
+	local comps, doors, pods, exits, vents = {}, {}, {}, {}, {}
+	local root = ActiveMapCached() or Workspace
+	for _, v in ipairs(root:GetDescendants()) do
+		if v.Name == "ComputerTable" and v:FindFirstChild("Screen") then comps[#comps + 1] = v
+		elseif (v.Name == "SingleDoor" or v.Name == "DoubleDoor") and v:FindFirstChild("DoorTrigger") then doors[#doors + 1] = v
+		elseif v.Name == "FreezePod" then pods[#pods + 1] = v
+		elseif v.Name == "ExitDoor" then exits[#exits + 1] = v
+		elseif v.Name == "AirVent" or v.Name == "Vent" then vents[#vents + 1] = v end
+	end
+	Cache.Computers, Cache.Doors, Cache.FreezePods, Cache.Exits, Cache.Vents = comps, doors, pods, exits, vents
+	ClosetList, Cache.Lockers = {}, {}
+	for _, inst in ipairs(CollectionService:GetTagged("LOCKER")) do RegisterLocker(inst) end
+end
+
+local ESPGui = Instance.new("Folder")
+ESPGui.Name = "NovaESP"
+if not pcall(function() ESPGui.Parent = CoreGui end) then ESPGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local function ClearHighlights(cat)
+	for _, hl in ipairs(ActiveHighlights[cat] or {}) do if hl then pcall(function() hl:Destroy() end) end end
+	ActiveHighlights[cat] = {}
+	RemoveConn("esp_" .. cat)
+	if cat == "Computer" then PCBound = {} end
+end
+
+local function SweepHighlights(prefix)
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if inst:IsA("Highlight") and string.find(inst.Name, prefix, 1, true) == 1 then pcall(function() inst:Destroy() end) end
+	end
+	for _, inst in ipairs(ESPGui:GetChildren()) do
+		if inst:IsA("Highlight") and string.find(inst.Name, prefix, 1, true) == 1 then pcall(function() inst:Destroy() end) end
+	end
+end
+
+local function ApplyHighlight(obj, cat, color)
+	if not obj or not obj.Parent then return nil end
+	local hl = Instance.new("Highlight")
+	hl.Name, hl.Adornee, hl.FillColor, hl.OutlineColor = "Nova_" .. cat .. "_HL", obj, color, color
+	hl.DepthMode, hl.Parent = Enum.HighlightDepthMode.AlwaysOnTop, ESPGui
+	ActiveHighlights[cat][#ActiveHighlights[cat] + 1] = hl
+	return hl
+end
+
+local function BindComputerColor(obj)
+	if PCBound[obj] then return end
+	local s = ScreenOf(obj)
+	if not s then return end
+	PCBound[obj] = true
+	AddConn("esp_Computer_" .. tostring(obj), s:GetPropertyChangedSignal("Color"):Connect(function()
+		if Options.ESP.Computer then ApplyHighlight(obj, "Computer", GetComputerColor(obj)) end
+	end))
+end
+
+local function RefreshCategoryESP(cat)
+	ClearHighlights(cat)
+	if not Options.ESP[cat] then return end
+	ScanMap()
+	if cat == "Computer" then
+		for _, obj in ipairs(Cache.Computers) do ApplyHighlight(obj, "Computer", GetComputerColor(obj)); BindComputerColor(obj) end
+	elseif cat == "FreezePod" then
+		for _, obj in ipairs(Cache.FreezePods) do ApplyHighlight(obj, "FreezePod", Colors.FreezePod) end
+	elseif cat == "ExitDoor" then
+		for _, obj in ipairs(Cache.Exits) do ApplyHighlight(obj, "ExitDoor", Colors.ExitDoor) end
+	elseif cat == "Closet" then
+		for _, e in ipairs(ClosetList) do if e.model and e.model.Parent then ApplyHighlight(e.model, "Closet", Colors.Closet) end end
+	elseif cat == "Vent" then
+		for _, obj in ipairs(Cache.Vents) do ApplyHighlight(obj, "Vent", Colors.Vent) end
+	elseif cat == "Door" then
+		for _, v in ipairs(Cache.Doors) do
+			local target = (v.Name == "SingleDoor" and v:FindFirstChild("Door")) or v
+			local isOpen = false
+			pcall(function() isOpen = v.DoorTrigger.ActionSign.Value == 11 end)
+			ApplyHighlight(target, "Door", isOpen and Colors.DoorOpen or Colors.DoorClosed)
+		end
+	end
+end
+
+local function DropPlayerRecord(plr)
+	local rec = PlayerRecords[plr]
+	if rec and rec.hl then pcall(function() rec.hl:Destroy() end) end
+	PlayerRecords[plr] = nil
+end
+
+local function ApplyPlayerHighlight(plr)
+	if not plr or plr == LocalPlayer then return end
+	local char = plr.Character
+	if not Options.PlayerESP or not char or not char:FindFirstChild("HumanoidRootPart") then DropPlayerRecord(plr); return end
+	local rec = PlayerRecords[plr]
+	if rec and (rec.char ~= char or not rec.hl.Parent) then DropPlayerRecord(plr); rec = nil end
+	if not rec then
+		local hl = Instance.new("Highlight")
+		hl.Name, hl.Adornee, hl.DepthMode, hl.Parent = "Nova_Player_HL", char, Enum.HighlightDepthMode.AlwaysOnTop, ESPGui
+		rec = { char = char, hl = hl }
+		PlayerRecords[plr] = rec
+	end
+	local col = IsBeast(plr) and Colors.Beast or Colors.Survivor
+	rec.hl.FillColor, rec.hl.OutlineColor = col, col
+end
+
+local function ClearPlayerESP()
+	for p in pairs(PlayerRecords) do DropPlayerRecord(p) end
+	SweepHighlights("Nova_Player_HL")
+end
+
+local function TeleportHRP(cf)
+	local hrp = GetHRP()
+	if not hrp then return false end
+	hrp.CFrame, hrp.AssemblyLinearVelocity, hrp.AssemblyAngularVelocity = cf, Vector3.zero, Vector3.zero
+	return true
+end
+
+local function ApplyNoFog()
+	local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+	if atm then if Saved.fog == nil then Saved.fog = atm.Density end; atm.Density = 0 end
+	if Saved.brightness == nil then Saved.brightness = Lighting.Brightness end
+	if Saved.clockTime == nil then Saved.clockTime = Lighting.ClockTime end
+	Lighting.Brightness, Lighting.ClockTime = 2, 14
+end
+
+local function RestoreFog()
+	local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+	if atm and Saved.fog ~= nil then atm.Density = Saved.fog end
+	if Saved.brightness ~= nil then Lighting.Brightness = Saved.brightness end
+	if Saved.clockTime ~= nil then Lighting.ClockTime = Saved.clockTime end
+	Saved.fog, Saved.brightness, Saved.clockTime = nil, nil, nil
+end
+
+local function ApplyThirdPerson()
+	if not Saved.cam then Saved.cam = { mode = LocalPlayer.CameraMode, min = LocalPlayer.CameraMinZoomDistance, max = LocalPlayer.CameraMaxZoomDistance } end
+	LocalPlayer.CameraMode, LocalPlayer.CameraMinZoomDistance, LocalPlayer.CameraMaxZoomDistance = Enum.CameraMode.Classic, 0.5, 128
+end
+
+local function RestoreThirdPerson()
+	if not Saved.cam then return end
+	LocalPlayer.CameraMinZoomDistance, LocalPlayer.CameraMaxZoomDistance = Saved.cam.min, Saved.cam.max
+	LocalPlayer.CameraMode = IsBeast(LocalPlayer) and Enum.CameraMode.LockFirstPerson or Saved.cam.mode
+	Saved.cam = nil
+end
+
+UpdateCam = function()
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	if Options.BeastCam then
+		local beast = CurrentBeast()
+		local hum = beast and beast.Character and beast.Character:FindFirstChildOfClass("Humanoid")
+		if hum then cam.CameraSubject, cam.CameraType = hum, Enum.CameraType.Custom; return end
+	end
+	local hum = GetHum()
+	if hum then cam.CameraSubject, cam.CameraType = hum, Enum.CameraType.Custom end
+end
+
+local function ApplyCrawlSpeed()
+	local hum = GetHum()
+	if not hum or not Options.FastCrawl then return end
+	local s = StatsOf(LocalPlayer)
+	local crawling = s and s:FindFirstChild("IsCrawling") and s.IsCrawling.Value
+	if (crawling or (hum.WalkSpeed > 0 and hum.WalkSpeed <= 12)) and hum.WalkSpeed ~= Options.CrawlSpeed then
+		hum.WalkSpeed = Options.CrawlSpeed
+	end
+end
+
+local function RestoreMovement()
+	local hum = GetHum()
+	if not hum or not Options.AntiRagdoll or Legit.crawling or IsBeast(LocalPlayer) then return end
+	local cap = CapturedValue(LocalPlayer)
+	if cap and cap.Value then return end
+	local s = StatsOf(LocalPlayer)
+	local crawling = s and s:FindFirstChild("IsCrawling") and s.IsCrawling.Value
+	local target = crawling and (Options.FastCrawl and Options.CrawlSpeed or 8) or 16
+	if hum.WalkSpeed < target then hum.WalkSpeed = target end
+	if hum.PlatformStand then hum.PlatformStand = false end
+end
+
+local function ResetRagdoll(rag)
+	if not rag or rag.Value ~= true then return end
+	rag.Value = false
+	Knock.resets += 1
+	if not Legit.crawling then
+		FireRemote("Input", "Crawl", false)
+		task.delay(0.05, RestoreMovement)
+		task.delay(0.2, RestoreMovement)
+	end
+end
+
+local function BindKnock()
+	local f1 = StatsOf(LocalPlayer)
+	local rag = f1 and f1:FindFirstChild("Ragdoll")
+	if rag and rag:IsA("BoolValue") and not Knock.bound[rag] then
+		Knock.bound[rag] = true
+		Knock.conns[#Knock.conns + 1] = rag.Changed:Connect(function() ResetRagdoll(rag) end)
+		ResetRagdoll(rag)
+	end
+end
+
+local function StopKnock()
+	for _, c in ipairs(Knock.conns) do pcall(function() c:Disconnect() end) end
+	Knock.conns, Knock.bound = {}, {}
+end
+
+local function StartKnock()
+	BindKnock()
+	if Knock.loop then return end
+	Knock.loop = task.spawn(function()
+		while Options.AntiRagdoll and not Unloaded do
+			BindKnock()
+			for rag in pairs(Knock.bound) do if rag.Parent then ResetRagdoll(rag) end end
+			RestoreMovement()
+			task.wait(0.1)
+		end
+		Knock.loop = nil
+	end)
+end
+
+local function TriggerOf(obj)
+	if not obj then return nil end
+	if obj:IsA("BasePart") and obj:FindFirstChild("Event") then return obj end
+	for _, d in ipairs(obj:GetDescendants()) do if d:IsA("BasePart") and d:FindFirstChild("Event") then return d end end
+	return nil
+end
+
+local function DoRescue(target)
+	if Rescue.busy or IsBeast(LocalPlayer) then return end
+	local cap = CapturedValue(target)
+	if not cap then return end
+	Rescue.busy, Rescue.start = true, os.clock()
+	local hrp = GetHRP()
+	local back = hrp and hrp.CFrame
+	local root = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+	local deadline = os.clock() + 5
+	while os.clock() < deadline and cap.Value and not Unloaded do
+		local curHrp, hum = GetHRP(), GetHum()
+		if not curHrp or not hum or hum.Health <= 0 then break end
+		if root and root.Parent then
+			curHrp.CFrame = root.CFrame * CFrame.new(0, -Metrics.rootHeight * 1.5, 0) * CFrame.Angles(math.rad(90), 0, 0)
+			curHrp.AssemblyLinearVelocity, curHrp.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+		end
+		FireRemote("Input", "Action", true)
+		task.wait(0.05)
+	end
+	if back then TeleportHRP(back) end
+	Rescue.busy = false
+end
+
+local AuraRunning = false
+local function EnsureAuraLoop()
+	if AuraRunning then return end
+	AuraRunning = true
+	task.spawn(function()
+		while (Options.HitAura or Options.TieAura) and not Unloaded do
+			task.wait(0.1)
+			local hrp, hum = GetHRP(), GetHum()
+			if IsBeast(LocalPlayer) and hrp and hum and hum.Health > 0 then
+				local c = LocalPlayer.Character
+				local ev = c and ((c:FindFirstChild("Hammer") and c.Hammer:FindFirstChild("HammerEvent")) or c:FindFirstChild("HammerEvent", true))
+				if ev then
+					local now = os.clock()
+					for _, p in ipairs(Players:GetPlayers()) do
+						if p ~= LocalPlayer and not IsBeast(p) and p.Character then
+							local thrp, head = p.Character:FindFirstChild("HumanoidRootPart"), p.Character:FindFirstChild("Head")
+							local s = StatsOf(p)
+							local isDown = s and s:FindFirstChild("Ragdoll") and s.Ragdoll.Value == true
+							if thrp and head and (hrp.Position - thrp.Position).Magnitude <= AURA_REACH then
+								if isDown and Options.TieAura then
+									local st = TieState[p] or {}; TieState[p] = st
+									if not st.last or now - st.last >= 1 then
+										st.last = now
+										pcall(function() ev:FireServer("HammerTieUp", thrp, thrp.Position) end)
+									end
+								elseif not isDown and Options.HitAura and now - (LastHit[p] or 0) >= 0.4 then
+									LastHit[p] = now
+									pcall(function() ev:FireServer("HammerHit", head) end)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		AuraRunning = false
+	end)
+end
+
+local function ComputerOf(v)
+	local cur = v
+	for _ = 1, 5 do if not cur then return nil end; if cur.Name == "ComputerTable" then return cur end; cur = cur.Parent end
+	return nil
+end
+
+local function CoopCount(computer)
+	local n = 0
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer and not IsBeast(p) then
+			local ae = StatsOf(p) and StatsOf(p):FindFirstChild("ActionEvent")
+			if ae and ae.Value and ComputerOf(ae.Value) == computer then n += 1 end
+		end
+	end
+	return n
+end
+
+local function LegitCycle(computer, target)
+	if Legit.busy or os.clock() - Legit.last < 1.5 then return end
+	local hum = GetHum()
+	if not hum then return end
+	Legit.busy, Legit.start, Legit.last, Legit.crawling = true, os.clock(), os.clock(), true
+	pcall(function()
+		task.wait(0.15)
+		FireRemote("Input", "Crawl", true); hum.HipHeight = -2
+		if CrawlTrack then CrawlTrack:Play(0.1, 1, 0) end
+		task.wait(0.3)
+		FireRemote("Input", "Crawl", false); hum.HipHeight = 0
+		if CrawlTrack then CrawlTrack:Stop() end
+		task.wait(0.2)
+		FireRemote("Input", "Trigger", true, target); FireRemote("Input", "Action", true)
+	end)
+	Legit.crawling, Legit.busy = false, false
+end
+
+local function LegitWatch()
+	if not (Options.AntiFail and EffectiveMethod() == "Legit") or IsBeast(LocalPlayer) then return end
+	local s = StatsOf(LocalPlayer)
+	local action, anim = s and s:FindFirstChild("ActionEvent"), s and s:FindFirstChild("CurrentAnimation")
+	if not action or not anim or not action.Value then return end
+	local computer = ComputerOf(action.Value)
+	if not computer then return end
+	Legit.gen += 1
+	local gen = Legit.gen
+	task.spawn(function()
+		local deadline = os.clock() + 25
+		while Options.AntiFail and EffectiveMethod() == "Legit" and gen == Legit.gen and os.clock() < deadline and not Unloaded do
+			if IsComputerComplete(computer) then return end
+			if CoopCount(computer) > 0 then FireRemote("SetPlayerMinigameResult", true); task.wait(0.4)
+			else LegitCycle(computer, action.Value); task.wait(2.2) end
+		end
+	end)
+end
+
+SyncAntiFail = function()
+	local eff = EffectiveMethod()
+	Shared.AntiFail = Options.AntiFail and eff == "Hook"
+	Legit.gen += 1; Legit.busy = false; Legit.crawling = false
+	local s = StatsOf(LocalPlayer)
+	local action, anim = s and s:FindFirstChild("ActionEvent"), s and s:FindFirstChild("CurrentAnimation")
+	if Options.AntiFail and eff == "Legit" and action and anim then
+		AddConn("legit_watch", action:GetPropertyChangedSignal("Value"):Connect(LegitWatch))
+		if anim.Value == "Typing" and action.Value then task.spawn(LegitWatch) end
+	else
+		RemoveConn("legit_watch")
+		if CrawlTrack then pcall(function() CrawlTrack:Stop() end) end
+		local hum = GetHum(); if hum then hum.HipHeight = 0 end
+	end
+end
+
+local function BindActionBox()
+	RemoveConn("actionbox")
+	if not Options.AutoInteract or not ActionBox or not ActionBox.Parent then return end
+	AddConn("actionbox", ActionBox:GetPropertyChangedSignal("Visible"):Connect(function()
+		if Options.AutoInteract and ActionBox.Visible then FireRemote("Input", "Action", true) end
+	end))
+end
+
+local function BindActionEvent()
+	RemoveConn("actionevent")
+	local action = StatsOf(LocalPlayer) and StatsOf(LocalPlayer):FindFirstChild("ActionEvent")
+	if not Options.AutoInteract or not action then return end
+	AddConn("actionevent", action:GetPropertyChangedSignal("Value"):Connect(function()
+		if Options.AutoInteract and action.Value then FireRemote("Input", "Action", true) end
+	end))
+end
+
+local function EnsureActionBox()
+	BindActionEvent()
+	if ActionBox and ActionBox.Parent then BindActionBox(); return end
+	task.spawn(function()
+		local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+		local sg = pg and pg:WaitForChild("ScreenGui", 10)
+		local ab = sg and sg:WaitForChild("ActionBox", 10)
+		if ab then ActionBox = ab; BindActionBox() end
+	end)
+end
+
+-- ==========================================
+-- NOVA SIDE UI (2-COL GRID, NO CREDITS/DISCORD)
+-- ==========================================
+local Theme = {
+	Background = Color3.fromRGB(18, 18, 22), Sidebar = Color3.fromRGB(24, 24, 29),
+	ElementBg = Color3.fromRGB(32, 32, 38), ElementHover = Color3.fromRGB(42, 42, 48),
+	Text = Color3.fromRGB(245, 245, 245), SubText = Color3.fromRGB(140, 140, 150),
+	Accent = Color3.fromRGB(90, 105, 235), Outline = Color3.fromRGB(45, 45, 50),
+}
+
+local function Tween(obj, props, t)
+	local tw = TweenService:Create(obj, TweenInfo.new(t or 0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
+	tw:Play(); return tw
+end
+
+local NotifGui = Instance.new("ScreenGui")
+NotifGui.Name, NotifGui.ResetOnSpawn = "NovaNotifications", false
+if not pcall(function() NotifGui.Parent = CoreGui end) then NotifGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local NotifContainer = Instance.new("Frame", NotifGui)
+NotifContainer.Size, NotifContainer.Position, NotifContainer.BackgroundTransparency = UDim2.new(0, 300, 1, -20), UDim2.new(1, -320, 0, 20), 1
+local NotifLayout = Instance.new("UIListLayout", NotifContainer)
+NotifLayout.SortOrder, NotifLayout.VerticalAlignment, NotifLayout.Padding = Enum.SortOrder.LayoutOrder, Enum.VerticalAlignment.Bottom, UDim.new(0, 8)
+
+local function Notify(title, text, duration)
+	if Unloaded then return end
+	local n = Instance.new("Frame", NotifContainer)
+	n.Size, n.BackgroundColor3, n.BackgroundTransparency = UDim2.new(1, 30, 0, 64), Theme.Sidebar, 1
+	Instance.new("UICorner", n).CornerRadius = UDim.new(0, 6)
+	local tl = Instance.new("TextLabel", n)
+	tl.Size, tl.Position, tl.BackgroundTransparency, tl.Text, tl.TextColor3, tl.Font, tl.TextSize, tl.TextXAlignment = UDim2.new(1, -16, 0, 22), UDim2.new(0, 8, 0, 4), 1, title or "Nova", Theme.Text, Enum.Font.GothamBold, 13, Enum.TextXAlignment.Left
+	local xl = Instance.new("TextLabel", n)
+	xl.Size, xl.Position, xl.BackgroundTransparency, xl.Text, xl.TextColor3, xl.Font, xl.TextSize, xl.TextXAlignment, xl.TextWrapped = UDim2.new(1, -16, 0, 32), UDim2.new(0, 8, 0, 26), 1, text or "", Theme.SubText, Enum.Font.GothamMedium, 12, Enum.TextXAlignment.Left, true
+	Tween(n, { Size = UDim2.new(1, 0, 0, 64), BackgroundTransparency = 0.05 }, 0.25)
+	task.delay(duration or 3, function()
+		if not n.Parent then return end
+		Tween(n, { BackgroundTransparency = 1 }, 0.25)
+		task.wait(0.26)
+		if n.Parent then n:Destroy() end
+	end)
+end
+
+local LockHubGui, LockHubMessageLabel, LockHubSubLabel
+local function EnsureLockHub()
+	if LockHubGui and LockHubGui.Parent then return LockHubGui end
+	local sg = Instance.new("ScreenGui")
+	sg.Name, sg.ResetOnSpawn, sg.Enabled = "NovaDeveloperLockHub", false, false
+	sg.Parent = GetGuiParent()
+	local card = Instance.new("Frame", sg)
+	card.Size, card.Position, card.BackgroundColor3 = UDim2.fromOffset(440, 170), UDim2.new(0.5, -220, 0.5, -85), Color3.fromRGB(18, 18, 22)
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
+	Instance.new("UIStroke", card).Color = Color3.fromRGB(255, 75, 75)
+	LockHubMessageLabel = Instance.new("TextLabel", card)
+	LockHubMessageLabel.Size, LockHubMessageLabel.Position, LockHubMessageLabel.BackgroundTransparency, LockHubMessageLabel.TextColor3, LockHubMessageLabel.Font, LockHubMessageLabel.TextSize, LockHubMessageLabel.TextWrapped = UDim2.new(1, -24, 0, 56), UDim2.fromOffset(12, 36), 1, Color3.new(1, 1, 1), Enum.Font.GothamBold, 16, true
+	LockHubMessageLabel.Text = "THE SCRIPT HAVE BEEN LOCKED BY THE DEVELOPER"
+	LockHubSubLabel = Instance.new("TextLabel", card)
+	LockHubSubLabel.Size, LockHubSubLabel.Position, LockHubSubLabel.BackgroundTransparency, LockHubSubLabel.TextColor3, LockHubSubLabel.Font, LockHubSubLabel.TextSize, LockHubSubLabel.TextWrapped = UDim2.new(1, -24, 0, 40), UDim2.fromOffset(12, 104), 1, Theme.SubText, Enum.Font.Gotham, 13, true
+	LockHubGui = sg
+	return sg
+end
+
+local Window, MainFrame
+local LastHubVisibleState = nil
+
+local function SetHubVisible(vis)
+	if Unloaded then return end
+	if not LoaderAnalysisComplete then vis = false end
+	if MainFrame then MainFrame.Visible = vis end
+end
+
+ForceHubHiddenDuringLoad = function()
+	if LoaderAnalysisComplete or Unloaded then return end
+	if MainFrame then MainFrame.Visible = false end
+end
+
+SyncLockHubState = function()
+	if not LoaderAnalysisComplete or Unloaded or not AllUpInfoData then return end
+	local blacklisted = (not IS_OWNER) and IsUserBlacklisted(LocalPlayer.UserId)
+	local locked = (not IS_OWNER) and (AllUpInfoData.Locked == true or blacklisted)
+	local hub = EnsureLockHub()
+	if locked then
+		LockHubSubLabel.Text = blacklisted and "Your account has been blacklisted by the developer." or "Nobody can use this script until the developer unlocks it."
+		hub.Enabled = true
+		SetHubVisible(false)
+	else
+		hub.Enabled = false
+		SetHubVisible(true)
+	end
+end
+
+local function CreateWindow(title)
+	local Win = { Tabs = {} }
+	local sg = Instance.new("ScreenGui")
+	sg.Name, sg.ResetOnSpawn = "NovaUI_FTF", false
+	if not pcall(function() sg.Parent = CoreGui end) then sg.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+	Win.ScreenGui = sg
+
+	MainFrame = Instance.new("Frame", sg)
+	MainFrame.Size, MainFrame.Position, MainFrame.BackgroundColor3, MainFrame.ClipsDescendants = UDim2.fromOffset(650, 440), UDim2.new(1, -666, 0.5, -220), Theme.Background, true
+	MainFrame.Visible = false
+	Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", MainFrame).Color = Theme.Outline
+
+	local top = Instance.new("Frame", MainFrame)
+	top.Size, top.BackgroundTransparency = UDim2.new(1, 0, 0, 32), 1
+	local dragging, dragStart, startPos
+	top.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging, dragStart, startPos = true, i.Position, MainFrame.Position end end)
+	UserInputService.InputChanged:Connect(function(i) if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then local d = i.Position - dragStart; MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y) end end)
+	UserInputService.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end end)
+
+	Hold(UserInputService.InputBegan:Connect(function(i, gp)
+		if not gp and i.KeyCode == Enum.KeyCode.RightShift and LoaderAnalysisComplete and not Unloaded then
+			local nextVis = not MainFrame.Visible
+			MainFrame.Visible = nextVis
+			PlayUISound(nextVis and OpenHubSound or CloseHubSound)
+		end
+	end))
+
+	local sidebar = Instance.new("Frame", MainFrame)
+	sidebar.Size, sidebar.BackgroundColor3, sidebar.BorderSizePixel = UDim2.new(0, 148, 1, 0), Theme.Sidebar, 0
+	local tl = Instance.new("TextLabel", sidebar)
+	tl.Size, tl.BackgroundTransparency, tl.Text, tl.TextColor3, tl.Font, tl.TextSize = UDim2.new(1, 0, 0, 50), 1, title, Theme.Accent, Enum.Font.GothamBold, 17
+
+	local tabBox = Instance.new("ScrollingFrame", sidebar)
+	tabBox.Size, tabBox.Position, tabBox.BackgroundTransparency, tabBox.ScrollBarThickness = UDim2.new(1, 0, 1, -56), UDim2.fromOffset(0, 52), 1, 0
+	local tabLayout = Instance.new("UIListLayout", tabBox)
+	tabLayout.HorizontalAlignment, tabLayout.Padding = Enum.HorizontalAlignment.Center, UDim.new(0, 4)
+
+	local content = Instance.new("Frame", MainFrame)
+	content.Size, content.Position, content.BackgroundTransparency = UDim2.new(1, -160, 1, -16), UDim2.fromOffset(154, 8), 1
+
+	function Win:CreateTab(name)
+		local Tab = {}
+		local btn = Instance.new("TextButton", tabBox)
+		btn.Size, btn.BackgroundColor3, btn.BackgroundTransparency, btn.Text, btn.TextColor3, btn.Font, btn.TextSize = UDim2.new(0.9, 0, 0, 32), Theme.Accent, 1, name, Theme.SubText, Enum.Font.GothamMedium, 13
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+		btn.MouseButton1Click:Connect(function() PlayUISound(ClickButtonSound) end)
+
+		local scroll = Instance.new("ScrollingFrame", content)
+		scroll.Size, scroll.BackgroundTransparency, scroll.ScrollBarThickness, scroll.Visible = UDim2.new(1, 0, 1, 0), 1, 3, false
+		local grid = Instance.new("UIGridLayout", scroll)
+		grid.CellSize, grid.CellPadding, grid.SortOrder = UDim2.fromOffset(228, 38), UDim2.fromOffset(8, 8), Enum.SortOrder.LayoutOrder
+		grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() scroll.CanvasSize = UDim2.new(0, 0, 0, grid.AbsoluteContentSize.Y + 14) end)
+
+		btn.MouseButton1Click:Connect(function()
+			for _, t in ipairs(Win.Tabs) do t.Scroll.Visible = false; Tween(t.Btn, { BackgroundTransparency = 1, TextColor3 = Theme.SubText }, 0.15) end
+			scroll.Visible = true; Tween(btn, { BackgroundTransparency = 0.8, TextColor3 = Theme.Text }, 0.15)
+		end)
+		Tab.Scroll, Tab.Btn = scroll, btn
+		Win.Tabs[#Win.Tabs + 1] = Tab
+		if #Win.Tabs == 1 then scroll.Visible = true; btn.BackgroundTransparency = 0.8; btn.TextColor3 = Theme.Text end
+
+		function Tab:CreateSection(sec)
+			local l = Instance.new("TextLabel", scroll)
+			l.Size, l.BackgroundTransparency, l.Text, l.TextColor3, l.Font, l.TextSize, l.TextXAlignment = UDim2.fromOffset(464, 22), 1, sec, Theme.Accent, Enum.Font.GothamBold, 12, Enum.TextXAlignment.Left
+		end
+		function Tab:CreateButton(nameStr, cb)
+			local b = Instance.new("TextButton", scroll)
+			b.Size, b.BackgroundColor3, b.Text, b.TextColor3, b.Font, b.TextSize, b.TextWrapped = UDim2.fromOffset(228, 38), Theme.ElementBg, nameStr, Theme.Text, Enum.Font.GothamMedium, 12, true
+			Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6); Instance.new("UIStroke", b).Color = Theme.Outline
+			b.MouseButton1Click:Connect(function() PlayUISound(ClickButtonSound); if cb then pcall(cb) end end)
+			return b
+		end
+		function Tab:CreateToggle(nameStr, def, cb)
+			local state = def == true
+			ConfigData[nameStr] = state
+			local f = Instance.new("TextButton", scroll)
+			f.Size, f.BackgroundColor3, f.Text, f.AutoButtonColor = UDim2.fromOffset(228, 38), Theme.ElementBg, "", false
+			Instance.new("UICorner", f).CornerRadius = UDim.new(0, 6); Instance.new("UIStroke", f).Color = Theme.Outline
+			local l = Instance.new("TextLabel", f)
+			l.Size, l.Position, l.BackgroundTransparency, l.Text, l.TextColor3, l.Font, l.TextSize, l.TextXAlignment, l.TextTruncate = UDim2.new(1, -56, 1, 0), UDim2.fromOffset(8, 0), 1, nameStr, Theme.Text, Enum.Font.GothamMedium, 12, Enum.TextXAlignment.Left, Enum.TextTruncate.AtEnd
+			local bg = Instance.new("Frame", f)
+			bg.Size, bg.Position, bg.BackgroundColor3 = UDim2.fromOffset(38, 20), UDim2.new(1, -46, 0.5, -10), state and Theme.Accent or Theme.Outline
+			Instance.new("UICorner", bg).CornerRadius = UDim.new(1, 0)
+			local dot = Instance.new("Frame", bg)
+			dot.Size, dot.Position, dot.BackgroundColor3 = UDim2.fromOffset(16, 16), state and UDim2.new(1, -18, 0.5, -8) or UDim2.fromOffset(2, 6), Color3.new(1, 1, 1)
+			Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+			local obj = { CurrentStatus = state }
+			local function setState(v, silent)
+				state = not not v; obj.CurrentStatus = state; ConfigData[nameStr] = state
+				Tween(bg, { BackgroundColor3 = state and Theme.Accent or Theme.Outline }, 0.15)
+				Tween(dot, { Position = state and UDim2.new(1, -18, 0.5, -8) or UDim2.fromOffset(2, 2) }, 0.15)
+				if not silent and cb then pcall(cb, state) end
+			end
+			obj.Set = setState
+			f.MouseButton1Click:Connect(function() PlayUISound(ClickButtonSound); setState(not state, false) end)
+			Controls[nameStr] = obj
+			return obj
+		end
+		function Tab:CreateDropdown(nameStr, vals, def, cb)
+			local idx, cur = 1, def or vals[1] or "None"
+			for i, v in ipairs(vals) do if v == cur then idx = i; break end end
+			ConfigData[nameStr] = cur
+			local b = Instance.new("TextButton", scroll)
+			b.Size, b.BackgroundColor3, b.Text, b.TextColor3, b.Font, b.TextSize, b.TextWrapped = UDim2.fromOffset(228, 38), Theme.ElementBg, nameStr .. ": " .. cur, Theme.Text, Enum.Font.GothamMedium, 11, true
+			Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6); Instance.new("UIStroke", b).Color = Theme.Outline
+			local obj = {}
+			local function setOpt(v, silent)
+				cur = v; ConfigData[nameStr] = cur; b.Text = nameStr .. ": " .. cur
+				if not silent and cb then pcall(cb, cur) end
+			end
+			obj.Set = setOpt
+			b.MouseButton1Click:Connect(function() PlayUISound(ClickButtonSound); idx = (idx % #vals) + 1; setOpt(vals[idx], false) end)
+			Controls[nameStr] = obj
+			return obj
+		end
+		function Tab:CreateInput(nameStr, placeholder, cb)
+			local tb = Instance.new("TextBox", scroll)
+			tb.Size, tb.BackgroundColor3, tb.Text, tb.PlaceholderText, tb.TextColor3, tb.Font, tb.TextSize = UDim2.fromOffset(228, 38), Theme.ElementBg, "", placeholder or "", Theme.Text, Enum.Font.GothamMedium, 12
+			Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 6); Instance.new("UIStroke", tb).Color = Theme.Outline
+			tb.FocusLost:Connect(function() if cb then pcall(cb, tb.Text) end end)
+			return tb
+		end
+		function Tab:CreateLabel(textStr)
+			local l = Instance.new("TextLabel", scroll)
+			l.Size, l.BackgroundColor3, l.Text, l.TextColor3, l.Font, l.TextSize, l.TextWrapped, l.TextXAlignment = UDim2.fromOffset(464, 72), Theme.ElementBg, textStr, Theme.SubText, Enum.Font.Code, 11, true, Enum.TextXAlignment.Left
+			Instance.new("UICorner", l).CornerRadius = UDim.new(0, 6)
+			return l
+		end
+		return Tab
+	end
+	return Win
+end
+
+-- ==========================================
+-- LOADER PIPELINE (STRICT FTF GATE)
+-- ==========================================
+CreateLoaderCard()
+SetLoaderProgress(0.06, "Detecting executor...", false)
+DETECTED_EXECUTOR = getRealExecutor()
+SetLoaderLine("executor", "Executor: " .. DETECTED_EXECUTOR)
+
+SetLoaderProgress(0.18, "Identifying game...", false)
+IdentifyCurrentGame()
+
+SetLoaderProgress(0.32, "Checking game support...", false)
+if not IsFleeTheFacility(DetectedGame) then
+	AbortWithMessage("gate", "ONLY FTF IS SUPPORTED", true)
+	return
+end
+SetLoaderLine("gate", "Game check: supported (FTF)")
+
+SetLoaderProgress(0.48, "Checking anti cheat...", false)
+local report = AnalyzeGameAntiCheat()
+SetLoaderLine("ac", report.DetectedCount > 0 and "Checking anti cheat: bad" or "Checking anti cheat: ok")
+
+SetLoaderProgress(0.65, "Building features...", false)
+AllUpInfoData = LoadAllUpInfoData()
+AllUpInfoData.UniqueUsers[MyUserKey] = true
+AllUpInfoData.UserExecutions[MyUserKey] = (AllUpInfoData.UserExecutions[MyUserKey] or 0) + 1
+AllUpInfoData.ExecutorProfiles[MyUserKey] = {
+	DisplayName = LocalPlayer.DisplayName, Username = LocalPlayer.Name,
+	UserId = LocalPlayer.UserId, Runs = AllUpInfoData.UserExecutions[MyUserKey],
+}
+SaveAllUpInfoData(AllUpInfoData)
+for _, p in ipairs(Players:GetPlayers()) do LiveCurrentExecutors[tostring(p.UserId)] = true end
+LiveCurrentExecutors[MyUserKey] = true
+
+BoomboxSound = Instance.new("Sound"); BoomboxSound.Name, BoomboxSound.Parent = "NovaBoomboxSound", SoundService
+UISoundFolder = Instance.new("Folder"); UISoundFolder.Name, UISoundFolder.Parent = "NovaUISounds", SoundService
+OpenHubSound = MakeUISound("OpenHubSound", SWORD_UNSHEATH_ID, 0.5, 1.0)
+CloseHubSound = MakeUISound("CloseHubSound", SWORD_SLASH_ID, 0.45, 1.0)
+ClickButtonSound = MakeUISound("ClickButtonSound", SWORD_LUNGE_ID, 0.35, 1.0)
+ApplyUISoundStyle()
+
+InstallHook()
+SyncAntiFail()
+EnsureActionBox()
+ScanMap(true)
+SetLoaderLine("features", "Building features: done")
+
+SetLoaderProgress(0.82, "Building hub...", false)
+Window = CreateWindow("Nova FTF")
+HubBuilt = true
+
+local InfoTab = Window:CreateTab("Game Info")
+local AutoFarmTab = Window:CreateTab("Auto Farm")
+local EspTab = Window:CreateTab("Visuals")
+local BeastTab = Window:CreateTab("Beast")
+local SurvTab = Window:CreateTab("Survivor")
+local TpTab = Window:CreateTab("Teleport")
+local PlayerTab = Window:CreateTab("Player")
+local AllUpTab = Window:CreateTab("All Up Info")
+local ConfigTab = Window:CreateTab("Settings")
+
+InfoTab:CreateSection("Live Stats")
+local MapLbl = InfoTab:CreateButton("Map: Loading...", nil)
+local CompLbl = InfoTab:CreateButton("Computers Left: ...", nil)
+local PowerLbl = InfoTab:CreateButton("Beast Power: Unknown", nil)
+local TimeLbl = InfoTab:CreateButton("Time Left: ...", nil)
+local ActiveLbl = InfoTab:CreateButton("Game Active: No", nil)
+local TelemetryLbl = InfoTab:CreateButton("Ping / Mode: ...", nil)
+
+AutoFarmTab:CreateSection("Auto Farm (Nova)")
+local function WalkTo(targetPos)
+	local hrp, hum = GetHRP(), GetHum()
+	if not hrp or not hum then return end
+	local path = PathfindingService:CreatePath({ AgentRadius = 3, AgentHeight = 5 })
+	path:ComputeAsync(hrp.Position, targetPos)
+	for _, wp in ipairs(path:GetWaypoints()) do
+		if not Options.AutoFarm or Unloaded then break end
+		hum:MoveTo(wp.Position); hum.MoveToFinished:Wait()
+	end
+end
+AutoFarmTab:CreateDropdown("Farm Mode", { "Pathfind (Undetected)", "Teleport" }, "Pathfind (Undetected)", function(o) Options.FarmMode = o end)
+AutoFarmTab:CreateToggle("Auto Farm Computers", false, function(s) Options.AutoFarm = s end)
+AutoFarmTab:CreateButton("Rescue Random Frozen", function()
+	task.spawn(function()
+		local list = {}
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer and not IsBeast(p) then
+				local cap = CapturedValue(p)
+				if cap and cap.Value then list[#list + 1] = p end
+			end
+		end
+		if #list > 0 then DoRescue(list[math.random(1, #list)]) else Notify("Rescue", "No captured player found.", 3) end
+	end)
+end)
+
+EspTab:CreateSection("FTF ESP & World")
+EspTab:CreateToggle("Player ESP", false, function(s) Options.PlayerESP = s; if s then for _, p in ipairs(Players:GetPlayers()) do ApplyPlayerHighlight(p) end else ClearPlayerESP() end end)
+for _, def in ipairs({
+	{ "Computer ESP", "Computer" }, { "Door ESP", "Door" }, { "Freeze Pod ESP", "FreezePod" },
+	{ "Exit Door ESP", "ExitDoor" }, { "Locker ESP", "Closet" }, { "Air Vent ESP", "Vent" },
+}) do
+	EspTab:CreateToggle(def[1], false, function(s) Options.ESP[def[2]] = s; RefreshCategoryESP(def[2]) end)
+end
+EspTab:CreateToggle("No Fog / Fullbright", false, function(s) Options.NoFog = s; if s then ApplyNoFog() else RestoreFog() end end)
+
+BeastTab:CreateSection("Beast Tools")
+local sprintBegan, sprintEnded
+local function ToggleSprint(state, reqBeast)
+	if reqBeast and not IsBeast(LocalPlayer) then return end
+	if sprintBegan then sprintBegan:Disconnect(); sprintBegan = nil end
+	if sprintEnded then sprintEnded:Disconnect(); sprintEnded = nil end
+	if state then
+		sprintBegan = UserInputService.InputBegan:Connect(function(k, gp) if not gp and k.KeyCode == Enum.KeyCode.Q and GetHum() then GetHum().WalkSpeed = 30 end end)
+		sprintEnded = UserInputService.InputEnded:Connect(function(k) if k.KeyCode == Enum.KeyCode.Q and GetHum() then GetHum().WalkSpeed = 16 end end)
+	elseif GetHum() then GetHum().WalkSpeed = 16 end
+end
+local BeastSprint = BeastTab:CreateToggle("Infinite Sprint (Q)", false, function(s) ToggleSprint(s, true) end)
+BeastTab:CreateToggle("Toggle Crawl", false, function(s) local dc = StatsOf(LocalPlayer) and StatsOf(LocalPlayer):FindFirstChild("DisableCrawl"); if IsBeast(LocalPlayer) and dc then dc.Value = not s end end)
+BeastTab:CreateToggle("Hit Aura", false, function(s) Options.HitAura = s; if s then EnsureAuraLoop() end end)
+BeastTab:CreateToggle("Tie Aura", false, function(s) Options.TieAura = s; if s then EnsureAuraLoop() end end)
+BeastTab:CreateToggle("Beast Camera", false, function(s) Options.BeastCam = s; UpdateCam() end)
+BeastTab:CreateButton("Fix Camera", function() RestoreThirdPerson(); Options.BeastCam = false; UpdateCam() end)
+
+SurvTab:CreateSection("Survivor & Anti-Fail")
+local SurvSprint = SurvTab:CreateToggle("Sprint (Q)", false, function(s) ToggleSprint(s, false) end)
+SurvTab:CreateToggle("Infinite Jump", false, function(s) Options.InfJump = s end)
+SurvTab:CreateToggle("Anti-Fail / Auto Hack", true, function(s) Options.AntiFail = s; SyncAntiFail() end)
+SurvTab:CreateDropdown("Anti-Fail Mode", { "Default", "Legit" }, "Default", function(o) Options.FailMethod = o; if o == "Default" then InstallHook() end; SyncAntiFail() end)
+SurvTab:CreateToggle("Timing Hack", false, function(s) Options.TimingHack = s end)
+SurvTab:CreateToggle("Fast Crawl", false, function(s) Options.FastCrawl = s; if s then ApplyCrawlSpeed() end end)
+SurvTab:CreateToggle("Anti Knockdown", false, function(s) Options.AntiRagdoll = s; if s then StartKnock(); RestoreMovement() else StopKnock() end end)
+SurvTab:CreateToggle("Auto Interact", false, function(s) Options.AutoInteract = s; if s then EnsureActionBox() else RemoveConn("actionbox"); RemoveConn("actionevent") end end)
+SurvTab:CreateToggle("Auto-Flop on Hit", false, function(s) Options.AutoFlop = s end)
+
+TpTab:CreateSection("Teleports")
+local tpIdx = { Comp = 0, Exit = 0, Pod = 0 }
+TpTab:CreateButton("TP Computer", function() ScanMap(); if #Cache.Computers > 0 then tpIdx.Comp = (tpIdx.Comp % #Cache.Computers) + 1; TeleportHRP(Cache.Computers[tpIdx.Comp]:GetPivot() * CFrame.new(0, 0, -4)) end end)
+TpTab:CreateButton("TP Exit", function() ScanMap(); if #Cache.Exits > 0 then tpIdx.Exit = (tpIdx.Exit % #Cache.Exits) + 1; TeleportHRP(Cache.Exits[tpIdx.Exit]:GetPivot() * CFrame.new(0, 0, -5)) end end)
+TpTab:CreateButton("TP Freeze Pod", function() ScanMap(); if #Cache.FreezePods > 0 then tpIdx.Pod = (tpIdx.Pod % #Cache.FreezePods) + 1; TeleportHRP(Cache.FreezePods[tpIdx.Pod]:GetPivot() * CFrame.new(0, 0, -4)) end end)
+TpTab:CreateButton("TP Locker", function()
+	ScanMap(); local hrp = GetHRP(); if not hrp then return end
+	local bestCF, bestD
+	for _, e in ipairs(ClosetList) do
+		local cf = GetClosetCFrame(e)
+		if cf then local d = (hrp.Position - cf.Position).Magnitude; if not bestD or d < bestD then bestCF, bestD = cf, d end end
+	end
+	if bestCF then TeleportHRP(bestCF) end
+end)
+TpTab:CreateButton("TP Beast", function() local b = CurrentBeast(); local bhrp = b and GetHRP(b); if bhrp then TeleportHRP(bhrp.CFrame * CFrame.new(0, 0, -5)) end end)
+TpTab:CreateButton("Spawn", function() TeleportHRP(CFrame.new(111, 8, -414)) end)
+TpTab:CreateButton("Map Voting", function() TeleportHRP(CFrame.new(157, 4, -344)) end)
+TpTab:CreateButton("Cave", function() TeleportHRP(CFrame.new(279, -11, -366)) end)
+TpTab:CreateButton("Trading", function() TeleportHRP(CFrame.new(65, 4, -308)) end)
+
+PlayerTab:CreateSection("Player & Audio")
+PlayerTab:CreateToggle("Anti-AFK", true, function(s) Options.AntiAFK = s end)
+PlayerTab:CreateToggle("Force Third Person", false, function(s) Options.ThirdPerson = s; if s then ApplyThirdPerson() else RestoreThirdPerson() end end)
+PlayerTab:CreateToggle("UI Sounds", true, function(s) Options.UISoundsEnabled = s end)
+PlayerTab:CreateDropdown("UI Sound Style", UISoundChoices, "Sword", function(s) Options.UISoundStyle = s; ApplyUISoundStyle(); PlayUISound(ClickButtonSound) end)
+PlayerTab:CreateInput("Custom Sound ID", "Enter Sound ID...", function(v) Options.UICustomSoundId = v; if Options.UISoundStyle == "Custom" then ApplyUISoundStyle() end end)
+PlayerTab:CreateInput("Boombox Music ID", "Enter Sound ID...", function(v) Options.BoomboxId = v end)
+PlayerTab:CreateButton("Play Music", function()
+	local id = NormalizeSoundId(Options.BoomboxId)
+	if id and BoomboxSound then BoomboxSound.SoundId, BoomboxSound.Looped, BoomboxSound.Volume = id, Options.BoomboxLoop, Options.BoomboxVolume; BoomboxSound:Play() end
+end)
+PlayerTab:CreateButton("Stop Music", function() if BoomboxSound then BoomboxSound:Stop() end end)
+PlayerTab:CreateButton("Rejoin", function() pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end) end)
+PlayerTab:CreateButton("Server Hop", function() pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end) end)
+
+-- All Up Info Tab
+AllUpTab:CreateSection("Profile & Feedback")
+local ProfileLbl = AllUpTab:CreateLabel("Loading...")
+local VoteLbl = AllUpTab:CreateLabel("Likes: 0 | Dislikes: 0")
+local CommentsLbl = AllUpTab:CreateLabel("No comments yet.")
+local draftComment = ""
+AllUpTab:CreateButton("Like", function() AllUpInfoData.UserVotes[MyUserKey] = (AllUpInfoData.UserVotes[MyUserKey] == "like") and nil or "like"; SaveAllUpInfoData(AllUpInfoData); RefreshAllUpInfoUI() end)
+AllUpTab:CreateButton("Dislike", function() AllUpInfoData.UserVotes[MyUserKey] = (AllUpInfoData.UserVotes[MyUserKey] == "dislike") and nil or "dislike"; SaveAllUpInfoData(AllUpInfoData); RefreshAllUpInfoUI() end)
+AllUpTab:CreateInput("Write Comment", "Type comment...", function(t) draftComment = tostring(t or "") end)
+AllUpTab:CreateButton("Post Comment", function()
+	local c = draftComment:gsub("^%s+", ""):gsub("%s+$", "")
+	if #c > 0 then
+		table.insert(AllUpInfoData.Comments, { DisplayName = LocalPlayer.DisplayName, Username = LocalPlayer.Name, UserId = LocalPlayer.UserId, Text = c })
+		draftComment = ""; SaveAllUpInfoData(AllUpInfoData); RefreshAllUpInfoUI()
+	end
+end)
+if IS_OWNER then
+	AllUpTab:CreateSection("Owner Controls")
+	AllUpTab:CreateToggle("Lock Script (Non-Owners)", AllUpInfoData.Locked, function(l) AllUpInfoData.Locked = l; SaveAllUpInfoData(AllUpInfoData); SyncLockHubState(); RefreshAllUpInfoUI() end)
+	AllUpTab:CreateButton("Reset Votes & Comments", function() table.clear(AllUpInfoData.UserVotes); table.clear(AllUpInfoData.Comments); SaveAllUpInfoData(AllUpInfoData); RefreshAllUpInfoUI() end)
+end
+
+RefreshAllUpInfoUI = function()
+	if Unloaded or not HubBuilt then return end
+	local l, d = GetVoteCounts()
+	local v = AllUpInfoData.UserVotes[MyUserKey] or "NONE"
+	ProfileLbl.Text = string.format("Game: %s\nExecutor: %s\nUser: %s (@%s) [%d]\nRuns: %d | Vote: %s", DetectedGame.Name, DETECTED_EXECUTOR, LocalPlayer.DisplayName, LocalPlayer.Name, LocalPlayer.UserId, AllUpInfoData.UserExecutions[MyUserKey] or 1, string.upper(v))
+	VoteLbl.Text = string.format("Likes: %d | Dislikes: %d | Saved Users: %d | Live: %d", l, d, GetSavedExecutionCount(), GetCurrentExecutorCount())
+	if #AllUpInfoData.Comments == 0 then CommentsLbl.Text = "No comments yet."
+	else
+		local lines = {}
+		for i = #AllUpInfoData.Comments, math.max(1, #AllUpInfoData.Comments - 5), -1 do
+			local it = AllUpInfoData.Comments[i]
+			lines[#lines + 1] = string.format("%s: %s", it.DisplayName, it.Text)
+		end
+		CommentsLbl.Text = table.concat(lines, "\n")
+	end
+end
+
+ConfigTab:CreateSection("Config & Unload")
+ConfigTab:CreateButton("Save Config", function() if writefile then pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(ConfigData)); Notify("Config", "Saved.", 2) end) end end)
+ConfigTab:CreateButton("Load Config", function()
+	if isfile and readfile and isfile(CONFIG_FILE) then
+		pcall(function()
+			local data = HttpService:JSONDecode(readfile(CONFIG_FILE))
+			for k, val in pairs(data) do if Controls[k] and Controls[k].Set then Controls[k].Set(val, false) end end
+			Notify("Config", "Loaded.", 2)
+		end)
+	end
+end)
+ConfigTab:CreateButton("Unload Script", function() if genv.NOVA_FTF_UNLOAD then pcall(genv.NOVA_FTF_UNLOAD) end end)
+
+SetLoaderLine("hub", "Building hub: done")
+SetLoaderLine("coloring", "Applying coloring: done")
+
+-- Loops
+Hold(UserInputService.JumpRequest:Connect(function()
+	local hrp = GetHRP()
+	if Options.InfJump and hrp and not Unloaded then hrp.AssemblyLinearVelocity = Vector3.new(0, 36, 0) end
+end))
+
+task.spawn(function()
+	local mMap = ReplicatedStorage:WaitForChild("CurrentMap", 10)
+	local mComp = ReplicatedStorage:WaitForChild("ComputersLeft", 10)
+	local mPow = ReplicatedStorage:WaitForChild("CurrentPower", 10)
+	local mTime = ReplicatedStorage:WaitForChild("GameTimer", 10)
+	local mAct = ReplicatedStorage:WaitForChild("IsGameActive", 10)
+	if mMap then local function u() MapLbl.Text = "Map: " .. (mMap.Value and mMap.Value.Name or "Lobby") end; Hold(mMap.Changed:Connect(u)); u() end
+	if mComp then local function u() CompLbl.Text = "Computers Left: " .. tostring(mComp.Value) end; Hold(mComp.Changed:Connect(u)); u() end
+	if mPow then local function u() PowerLbl.Text = "Beast Power: " .. tostring(mPow.Value) end; Hold(mPow.Changed:Connect(u)); u() end
+	if mTime then Hold(mTime.Changed:Connect(function() TimeLbl.Text = string.format("Time Left: %02d:%02d", math.floor(mTime.Value / 60), mTime.Value % 60) end)) end
+	if mAct then local function u() ActiveLbl.Text = "Game Active: " .. (mAct.Value and "Yes" or "No") end; Hold(mAct.Changed:Connect(u)); u() end
+end)
+
+task.spawn(function()
+	while not Unloaded do
+		task.wait(1)
+		if not Options.AutoFarm or not CanUseScriptFeatures() then continue end
+		ScanMap()
+		local targetComp
+		for _, v in ipairs(Cache.Computers) do
+			if v and v.Parent and v:FindFirstChild("Screen") and v.Screen.BrickColor == Brick.blue then targetComp = v; break end
+		end
+		if targetComp then
+			local trig = targetComp:FindFirstChild("ComputerTrigger3") or targetComp:FindFirstChild("Trigger")
+			local ev = trig and trig:FindFirstChild("Event")
+			if ev then
+				local pos = trig:GetPivot().Position
+				if Options.FarmMode == "Teleport" then TeleportHRP(CFrame.new(pos + Vector3.new(0, 1, 0))) else WalkTo(pos) end
+				task.wait(0.5)
+				if targetComp.Screen.BrickColor == Brick.blue then
+					FireRemote("Input", "Trigger", true, ev); task.wait(0.1); FireRemote("Input", "Action", true)
+					local t = 0
+					while targetComp:FindFirstChild("Screen") and targetComp.Screen.BrickColor == Brick.blue and t < 15 and not Unloaded do
+						FireRemote("SetPlayerMinigameResult", true); task.wait(0.2); t += 0.2
+					end
+					FireRemote("Input", "Action", false); FireRemote("Input", "Trigger", false, ev)
+					task.wait(2)
+				end
+			end
+		end
+	end
+end)
+
+local acc = { scan = 0, pulse = 0, flop = 0, info = 0 }
+Hold(RunService.Heartbeat:Connect(function(dt)
+	if Unloaded or BypassFailedTriggered then return end
+	acc.scan += dt; acc.pulse += dt; acc.flop += dt; acc.info += dt
+	if acc.scan >= 2.5 then
+		acc.scan = 0; ScanMap()
+		for cat, on in pairs(Options.ESP) do if on then RefreshCategoryESP(cat) end end
+		if Options.PlayerESP then for _, p in ipairs(Players:GetPlayers()) do ApplyPlayerHighlight(p) end end
+	end
+	if acc.pulse >= 0.4 then
+		acc.pulse = 0
+		local anim = StatsOf(LocalPlayer) and StatsOf(LocalPlayer):FindFirstChild("CurrentAnimation")
+		if Options.AntiFail and EffectiveMethod() == "Pulse" and anim and anim.Value == "Typing" and not IsBeast(LocalPlayer) then
+			FireRemote("SetPlayerMinigameResult", true)
+		end
+	end
+	if acc.flop >= 0.15 then
+		acc.flop = 0
+		if Options.AutoFlop then
+			local rag = StatsOf(LocalPlayer) and StatsOf(LocalPlayer):FindFirstChild("Ragdoll")
+			if rag and rag.Value == true then
+				FireRemote("Flop", Vector3.new(math.random(-500, 500), math.random(50, 500), math.random(-500, 500)))
+			end
+		end
+	end
+	if acc.info >= 0.5 then
+		acc.info = 0
+		local ping = 0; if PingItem then pcall(function() ping = PingItem:GetValue() end) end
+		TelemetryLbl.Text = string.format("Ping: %d ms | Mode: %s", math.floor(ping or 0), EffectiveMethod())
+	end
+end))
+SetLoaderLine("loops", "Live loops: done")
+
+FullScriptUnload = function()
+	Unloaded = true; ScriptUnloaded = true
+	for k in pairs(Options) do if type(Options[k]) == "boolean" then Options[k] = false end end
+	for k in pairs(Options.ESP) do Options.ESP[k] = false end
+	Shared.AntiFail = false
+	StopKnock()
+	for name in pairs(Connections) do RemoveConn(name) end
+	for _, c in ipairs(Lifespan) do pcall(function() c:Disconnect() end) end
+	table.clear(Lifespan)
+	for cat in pairs(ActiveHighlights) do ClearHighlights(cat) end
+	ClearPlayerESP(); SweepHighlights("Nova_")
+	RestoreFog(); RestoreThirdPerson()
+	if sprintBegan then pcall(function() sprintBegan:Disconnect() end) end
+	if sprintEnded then pcall(function() sprintEnded:Disconnect() end) end
+	if Window and Window.ScreenGui then pcall(function() Window.ScreenGui:Destroy() end) end
+	if LockHubGui then pcall(function() LockHubGui:Destroy() end) end
+	if NotifGui then pcall(function() NotifGui:Destroy() end) end
+	if ESPGui then pcall(function() ESPGui:Destroy() end) end
+	if BoomboxSound then pcall(function() BoomboxSound:Destroy() end) end
+	if UISoundFolder then pcall(function() UISoundFolder:Destroy() end) end
+	genv.NOVA_FTF_UNLOAD = nil
+end
+genv.NOVA_FTF_UNLOAD = FullScriptUnload
+
+Hold(LocalPlayer.Idled:Connect(function()
+	if Options.AntiAFK then pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new()) end) end
+end))
+
+Hold(LocalPlayer.CharacterAdded:Connect(function(char)
+	char:WaitForChild("Humanoid", 10); task.wait(0.3)
+	MeasureCharacter(); EnsureActionBox(); SyncAntiFail(); UpdateCam()
+	if Options.ThirdPerson then ApplyThirdPerson() end
+	if Options.AntiRagdoll then StopKnock(); StartKnock() end
+	if BeastSprint.CurrentStatus then ToggleSprint(true, true) end
+	if SurvSprint.CurrentStatus then ToggleSprint(true, false) end
+end))
+
+Hold(Players.PlayerRemoving:Connect(function(p) DropPlayerRecord(p); LastHit[p] = nil; TieState[p] = nil end))
+
+SetLoaderProgress(1.0, "Ready.", false)
+LoaderAnalysisComplete = true
+ScriptFeaturesActive = CanUseScriptFeatures()
+SyncLockHubState()
+RefreshAllUpInfoUI()
+if ScriptFeaturesActive then PlayUISound(OpenHubSound) end
+task.delay(0.35, function() if not Unloaded and not BypassFailedTriggered then DestroyLoaderCard() end end)
